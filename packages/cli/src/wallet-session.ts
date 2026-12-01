@@ -44,7 +44,7 @@ export async function openWalletStore(
   home = getVapiPaths().directory,
 ): Promise<WalletStore> {
   return await WalletStore.open(home, {
-    secrets: getSecretStore(dependencies),
+    secrets: getSecretStore(dependencies, home),
     env: getEnvironment(dependencies),
     ...(dependencies.now === undefined ? {} : { now: dependencies.now }),
   });
@@ -77,9 +77,9 @@ export async function targetWallet(
   return await selectWallet(await openWalletStore(dependencies, home), parsed, dependencies);
 }
 
-/** The OS secret store this run uses: the machine's, or the one a test injects. */
-export function getSecretStore(dependencies: CliDependencies): SecretStore {
-  return dependencies.secretStore ?? secretStore();
+/** The home-backed secret store this run uses, or the one a caller injects. */
+export function getSecretStore(dependencies: CliDependencies, home?: string): SecretStore {
+  return dependencies.secretStore ?? secretStore({ home, env: getEnvironment(dependencies) });
 }
 
 /**
@@ -91,14 +91,14 @@ export function getSecretStore(dependencies: CliDependencies): SecretStore {
  * wallet selection and agent markers.
  */
 export async function walletPassphrase(
-  target: { name: string },
+  target: WalletTarget,
   dependencies: CliDependencies,
   options: { confirm?: boolean } = {},
 ): Promise<ResolvedPassphrase> {
   const prompts = dependencies.prompts;
   return await resolvePassphrase(target.name, {
     env: process.env,
-    store: getSecretStore(dependencies),
+    store: getSecretStore(dependencies, target.store.home),
     ...(dependencies.interactive === undefined ? {} : { interactive: dependencies.interactive }),
     ...(options.confirm === undefined ? {} : { confirm: options.confirm }),
     prompt: async (prompt, hint) =>
@@ -113,7 +113,7 @@ export async function walletPassphrase(
  */
 export async function withResolvedPassphrase<T>(
   resolved: ResolvedPassphrase,
-  target: { name: string },
+  target: WalletTarget,
   dependencies: CliDependencies,
   use: (passphrase: string) => Promise<T>,
 ): Promise<T> {
@@ -122,7 +122,7 @@ export async function withResolvedPassphrase<T>(
   } catch (error) {
     if (resolved.source !== "secret-store" || !(error instanceof KeystoreError)) throw error;
     throw new KeystoreError(
-      staleStoredPassphraseMessage(target.name, getSecretStore(dependencies)),
+      staleStoredPassphraseMessage(target.name, getSecretStore(dependencies, target.store.home)),
       { cause: error },
     );
   }
