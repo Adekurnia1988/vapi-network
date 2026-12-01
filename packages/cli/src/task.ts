@@ -1,13 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
-import {
-  getCanonicalX402Usdc,
-  getVapiPaths,
-  KeystoreError,
-  loadConfig,
-  spendCapsForWallet,
-} from "@vapi-network/core";
+import { getVapiPaths, KeystoreError, loadConfig, spendCapsForWallet } from "@vapi-network/core";
 import {
   executeTaskV2,
   taskUsesV2,
@@ -29,6 +23,7 @@ import {
   fundTaskWithX402,
   requireTaskMethod,
   formatBaseUnitsUsd,
+  isTaskUsdcAsset,
   messageTask,
   questionsTask,
   askTask,
@@ -174,7 +169,7 @@ Vote --commit seals the salt in a local ballot under VAPI_HOME before vAPI sees 
 Watch requires an interval of at least 1s and a positive timeout. Auto-release uses the acting wallet's agent profile, or defaults, and releases only amounts strictly below the threshold.
 Posting without --fund moves no money. --fund applies task and daily caps before signing. Fund, post --fund, approve-bond, sign --action award-consent and award --worker need vAPI to report Tasks as available and stop before signing when it does not; a rerun of an operation that already signed something is resumed instead. Show or raise task limits with vapi accounts caps <name> [--max-per-task <usd>] [--approve-above <usd>].
 Base mainnet runs V2 only: the worker runs sign --action award-consent, then the poster runs award --worker <addr>. propose sends an offer the poster can read. award <proposalId> and sign without --action are V1 only. Task reads require tasks:read and writes require tasks:write; write access includes reads.
-Provider: profile without options shows your provider profile, its services, and its verification status with the three checks vAPI runs. The first run needs --name, --bio and at least one --skill; the first skill is your headline. Later runs change --bio, --language (up to 5), --location or the photo (--photo takes a PNG, JPEG or WebP image of at most 5 MB). The name and skills of a live profile cannot be changed from here yet. A new profile is live at once and vAPI reviews every unverified provider for the Verified badge on its own, so there is nothing to request.
+Provider: profile without options shows your provider profile, its services, and its verification status with the three checks vAPI runs. The first run needs --name, --bio and at least one --skill. Later runs change --bio, --language (up to 5), --location or the photo (--photo takes a PNG, JPEG or WebP image of at most 5 MB). The name and skills of a live profile cannot be changed from here yet. A new profile is live at once and vAPI reviews every unverified provider for the Verified badge on its own, so there is nothing to request.
 offer without options lists your services. With --title, --description and one to three --package values it publishes a service on the network vAPI reports; offer <offerId> changes the given fields, and --pause or --resume hides or shows it. A package is tier:usd:delivery time:summary with tier starter, standard or advanced, delivery time from 1h to 90d (90m, 48h, 7d), and a summary of 10 to 160 characters, for example starter:150:3d:One landing page with copy. --category defaults to general-digital. Profile and offer move no money; a buyer funds escrow only when they hire.
 The thread cursor is the previous page's nextBeforeSeq; --after reads older messages using beforeSeq.
 Every command accepts --json. Watch and a partially completed sign may write more than one JSON value. Human diagnostics go to stderr.
@@ -207,8 +202,22 @@ export class TaskCommandError extends Error {
 
 function mapTaskError(error: unknown): unknown {
   if (error instanceof TaskInputError) return new UsageError(error.message);
-  if (error instanceof TaskOperationError)
-    return new TaskCommandError(error.code, error.message, error.manifestHash, true, error.details);
+  if (error instanceof TaskOperationError) {
+    const retryAfter = error.details?.retryAfter;
+    const hint =
+      typeof retryAfter !== "string" || !retryAfter
+        ? ""
+        : /^\d+$/u.test(retryAfter)
+          ? ` Retry after ${retryAfter} seconds.`
+          : ` Retry-After: ${terminalText(retryAfter)}.`;
+    return new TaskCommandError(
+      error.code,
+      error.message + hint,
+      error.manifestHash,
+      true,
+      error.details,
+    );
+  }
   return error;
 }
 
@@ -1022,11 +1031,20 @@ async function taskCommandInner(
         result.pendingActions.length
           ? result.pendingActions.map((item) => {
               const link = new URL(item.deepLink, context.baseUrl).href;
-              if (item.action === "answer")
-                return [item.title, item.action, item.summary, link]
+              const title = terminalText(item.title, "label");
+              if (item.action === "answer") {
+                const count =
+                  typeof item.label === "string" && item.label.trim() ? item.label : item.summary;
+                return [
+                  title,
+                  item.action,
+                  typeof count === "string" && terminalText(count, "label"),
+                  link,
+                ]
                   .filter((part) => typeof part === "string" && part.length > 0)
                   .join(" · ");
-              return `${item.title} · ${item.action} · ${item.amountBaseUnits ? `$${formatBaseUnitsUsd(item.amountBaseUnits)} USDC` : "amount unavailable"} · due ${item.dueAt ?? "unspecified"} · ${link}`;
+              }
+              return `${title} · ${item.action} · ${item.amountBaseUnits ? `$${formatBaseUnitsUsd(item.amountBaseUnits)} USDC` : "amount unavailable"} · due ${item.dueAt ?? "unspecified"} · ${link}`;
             })
           : ["No pending actions."],
       );
@@ -1555,23 +1573,7 @@ class ScopeApprovalNeeded extends Error {
 }
 
 async function scopeTermsAmount(client: TasksClient, terms: SignedScopeTerms): Promise<string> {
-  const token = terms.asset.split("/erc20:")[1];
-  const canonical = getCanonicalX402Usdc(terms.network);
-  let isUsdc =
-    token !== undefined &&
-    canonical !== undefined &&
-    token.toLowerCase() === canonical.usdc.toLowerCase();
-  if (!isUsdc && token !== undefined) {
-    try {
-      const deployment = await client.deployment();
-      isUsdc =
-        deployment.configured &&
-        deployment.network === terms.network &&
-        deployment.usdc.toLowerCase() === token.toLowerCase();
-    } catch {
-      // A failed display-only token lookup leaves the amount in base units.
-    }
-  }
+  const isUsdc = await isTaskUsdcAsset(terms.network, terms.asset, () => client.deployment());
   return isUsdc
     ? `$${formatBaseUnitsUsd(terms.amountBaseUnits)} USDC`
     : `${terms.amountBaseUnits} base units (${terms.asset})`;
@@ -1848,7 +1850,7 @@ function taskDetailLines(
   ];
 }
 
-function questionText(text: string, field: "body" | "label" = "body"): string {
+function terminalText(text: string, field: "body" | "label" = "body"): string {
   // Keep public text on one terminal line and reserve attribution delimiters for the renderer.
   const escaped = JSON.stringify(text).replace(
     /[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu,
@@ -1858,11 +1860,11 @@ function questionText(text: string, field: "body" | "label" = "body"): string {
 }
 
 function questionLines(question: TaskQuestion): string[] {
-  const asker = questionText(question.asker.name || question.asker.address, "label");
+  const asker = terminalText(question.asker.name || question.asker.address, "label");
   const lines = [
-    `${questionText(question.id, "label")} · ${asker}: ${questionText(question.body)}`,
+    `${terminalText(question.id, "label")} · ${asker}: ${terminalText(question.body)}`,
   ];
-  if (question.answer) lines.push(`  Answer (poster): ${questionText(question.answer.body)}`);
+  if (question.answer) lines.push(`  Answer (poster): ${terminalText(question.answer.body)}`);
   type Reply = TaskQuestion["replies"][number];
   const children = new Map<string, Reply[]>();
   for (const reply of question.replies) {
@@ -1880,10 +1882,10 @@ function questionLines(question: TaskQuestion): string[] {
   pushChildren(question.id, 1);
   while (stack.length) {
     const { reply, depth } = stack.pop()!;
-    const author = questionText(reply.author.name || reply.author.address, "label");
+    const author = terminalText(reply.author.name || reply.author.address, "label");
     const poster = reply.author.isPoster ? " (poster)" : "";
     lines.push(
-      `${"  ".repeat(depth)}${questionText(reply.id, "label")} · ${author}${poster}: ${reply.hidden ? "[hidden]" : questionText(reply.body)}`,
+      `${"  ".repeat(depth)}${terminalText(reply.id, "label")} · ${author}${poster}: ${reply.hidden ? "[hidden]" : terminalText(reply.body)}`,
     );
     pushChildren(reply.id, Math.min(depth + 1, 3));
   }

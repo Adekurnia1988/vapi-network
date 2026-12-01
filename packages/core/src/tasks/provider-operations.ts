@@ -1,3 +1,8 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { basename } from "node:path";
+import { buffer } from "node:stream/consumers";
+
 import {
   TaskInputError,
   TaskOperationError,
@@ -6,9 +11,9 @@ import {
   type TaskOperationContext,
 } from "./operation-support.js";
 import { TasksClientError } from "./client.js";
+import { isTaskUsdcAsset } from "./money.js";
 import {
   TASK_PROVIDER_LIMITS,
-  TASK_PROVIDER_PHOTO_TYPES,
   offerCategory,
   offerSkills,
   providerLanguages,
@@ -87,11 +92,44 @@ export type ProviderProfileOutcome = {
 
 /** Checks a local photo before anything is uploaded. */
 export function providerPhoto(file: UploadFileInput): UploadFileInput {
-  if (!(TASK_PROVIDER_PHOTO_TYPES as readonly string[]).includes(file.contentType ?? ""))
-    throw new TaskInputError("The profile photo must be a PNG, JPEG or WebP image.");
-  if (file.bytes.byteLength < 1 || file.bytes.byteLength > TASK_PROVIDER_LIMITS.photoBytesMax)
+  if (file.bytes.byteLength > TASK_PROVIDER_LIMITS.photoBytesMax)
     throw new TaskInputError("The profile photo must be at most 5 MB.");
-  return { ...file, purpose: "avatar" };
+  const header = Buffer.from(file.bytes.subarray(0, 12));
+  const contentType = header.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+    ? "image/png"
+    : header.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))
+      ? "image/jpeg"
+      : header.toString("latin1", 0, 4) === "RIFF" && header.toString("latin1", 8, 12) === "WEBP"
+        ? "image/webp"
+        : undefined;
+  if (!contentType || (file.contentType !== undefined && file.contentType !== contentType))
+    throw new TaskInputError("The profile photo must be a PNG, JPEG or WebP image.");
+  return { ...file, contentType, purpose: "avatar" };
+}
+
+/** Call after sign-in. Bound the read even if the file grows after stat. */
+export async function readProviderPhoto(path: string): Promise<UploadFileInput> {
+  const maxBytes = TASK_PROVIDER_LIMITS.photoBytesMax;
+  try {
+    // Stat the opened file and avoid waiting for a writer if the path names a FIFO.
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const details = await file.stat();
+      if (!details.isFile()) throw new TaskInputError("The profile photo must be a regular file.");
+      if (details.size > maxBytes)
+        throw new TaskInputError("The profile photo must be at most 5 MB.");
+      // The end offset is inclusive, so a growing file can exceed the limit by one byte.
+      const bytes = await buffer(
+        file.createReadStream({ start: 0, end: maxBytes, autoClose: false }),
+      );
+      return providerPhoto({ fileName: basename(path), bytes });
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (error instanceof TaskInputError) throw error;
+    throw new TaskInputError(`Profile photo ${JSON.stringify(path)} could not be read.`);
+  }
 }
 
 /**
@@ -140,7 +178,7 @@ export async function providerProfileTask(
       throw new TaskInputError("There is no provider profile, so there is no photo to remove.");
     if (changes.displayName === undefined || changes.bio === undefined || !skills?.length)
       throw new TaskInputError(
-        "A new provider profile needs a name, a bio and at least one skill. The first skill shows as your headline.",
+        "A new provider profile needs a name, a bio and at least one skill.",
       );
   }
   if (changes.bio !== undefined) {
@@ -216,6 +254,7 @@ export type ProviderOfferChanges = {
   id?: string;
   title?: string;
   description?: string;
+  /** Packages priced in USDC base units, as produced by offerPackage. */
   packages?: readonly OfferPackage[];
   category?: string;
   skills?: readonly string[];
@@ -275,6 +314,24 @@ export async function providerOfferTask(
   };
   if (id !== undefined) {
     if (!touched) throw new TaskInputError("Say what to change on the service.");
+    if (changes.packages !== undefined) {
+      const { vendorProfile } = await providerRequest("offer", "providerProfile", context, () =>
+        requireTaskMethod(context.client, "providerProfile")(),
+      );
+      const offer = vendorProfile?.listings?.find(
+        (listing) => listing.id.toLowerCase() === id.toLowerCase(),
+      );
+      if (!offer)
+        throw new TaskOperationError(
+          "listing_not_found",
+          "This service was not found on the acting wallet's provider profile.",
+        );
+      if (!(await isTaskUsdcAsset(offer.network, offer.asset, () => context.client.deployment())))
+        throw new TaskOperationError(
+          "offer_asset_unsupported",
+          "Editing package prices in USD requires a service with a known USDC asset.",
+        );
+    }
     const result = await providerRequest("offer", "updateOffer", context, () =>
       requireTaskMethod(context.client, "updateOffer")(id, common as OfferUpdateInput, {
         idempotencyKey: context.randomUUID(),
@@ -292,6 +349,11 @@ export async function providerOfferTask(
     () => context.client.deployment(),
     context,
   );
+  if (!deployment.configured)
+    throw new TaskOperationError(
+      "offer_network_unavailable",
+      "Service publishing is unavailable on the current Tasks network.",
+    );
   const result = await providerRequest("offer", "createOffer", context, () =>
     requireTaskMethod(context.client, "createOffer")(
       {

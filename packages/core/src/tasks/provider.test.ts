@@ -5,13 +5,14 @@ import { createTasksClient, TasksClientError } from "./client.js";
 import { TaskInputError, type TaskOperationContext } from "./operation-support.js";
 import {
   offerPackage,
+  offerPackageSchema,
   parseOfferDeliveryTime,
   parseOfferPackage,
   providerVerification,
   TASK_PROVIDER_VERIFICATION_CHECKS,
   type OfferPackage,
 } from "./provider.js";
-import { providerOfferTask, providerProfileTask } from "./provider-operations.js";
+import { providerOfferTask, providerPhoto, providerProfileTask } from "./provider-operations.js";
 
 const KEY = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const PROFILE_ID = "11111111-1111-4111-8111-111111111111";
@@ -68,13 +69,15 @@ function profile(status = "pending", extra: Record<string, unknown> = {}) {
   };
 }
 
+const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
 const readyAvatar = {
   file: {
     id: FILE_ID,
     purpose: "avatar",
     fileName: "me.png",
     mimeType: "image/png",
-    sizeBytes: 3,
+    sizeBytes: PNG_SIGNATURE.length,
     sha256: "ab".repeat(32),
     state: "ready",
     createdAt: NOW,
@@ -213,6 +216,21 @@ describe("provider packages", () => {
     expect(() => parseOfferPackage(spec)).toThrowError(TaskInputError);
   });
 
+  it("accepts the largest uint256 price and rejects the next base unit in input and wire packages", () => {
+    const max = (1n << 256n) - 1n;
+    const usd = (amount: bigint) =>
+      `${amount / 1_000_000n}.${String(amount % 1_000_000n).padStart(6, "0")}`;
+    const spec = (amount: bigint) => `starter:${usd(amount)}:3d:One landing page with copy`;
+    expect(parseOfferPackage(spec(max)).priceBaseUnits).toBe(max.toString());
+    expect(() => parseOfferPackage(spec(max + 1n))).toThrow(/uint256/u);
+    expect(offerPackageSchema.safeParse({ ...pack, priceBaseUnits: max.toString() }).success).toBe(
+      true,
+    );
+    expect(
+      offerPackageSchema.safeParse({ ...pack, priceBaseUnits: String(max + 1n) }).success,
+    ).toBe(false);
+  });
+
   it("caps the summary at the inclusion limit", () => {
     expect(() =>
       offerPackage({
@@ -286,7 +304,7 @@ describe("providerProfileTask", () => {
       skills: ["Web design", "web DESIGN", "Copy"],
       languages: ["english"],
       location: "Lisbon",
-      photo: { fileName: "me.png", bytes: new Uint8Array([1, 2, 3]), contentType: "image/png" },
+      photo: { fileName: "me.png", bytes: PNG_SIGNATURE, contentType: "image/png" },
     });
     expect(outcome).toMatchObject({ action: "created", photoFileId: FILE_ID });
     const sent = await Promise.all(requests.map(summary));
@@ -302,7 +320,7 @@ describe("providerProfileTask", () => {
       purpose: "avatar",
       fileName: "me.png",
       mimeType: "image/png",
-      sizeBytes: 3,
+      sizeBytes: PNG_SIGNATURE.length,
     });
     expect(sent[2]!.auth).toBeNull();
     expect(sent[4]!.body).toEqual({
@@ -350,6 +368,22 @@ describe("providerProfileTask", () => {
     expect(requests).toHaveLength(1);
   });
 
+  it.each([
+    ["image/png", new Uint8Array([137, 80, 78, 71])],
+    ["image/jpeg", PNG_SIGNATURE],
+    ["image/webp", Buffer.from("RIFF0000WAVE", "ascii")],
+  ] as const)("refuses truncated, mismatched and spoofed %s signatures", (contentType, bytes) => {
+    expect(() => providerPhoto({ fileName: "photo", bytes, contentType })).toThrow(
+      /PNG, JPEG or WebP/u,
+    );
+  });
+
+  it("detects JPEG from the bytes when no MIME type was supplied", () => {
+    expect(
+      providerPhoto({ fileName: "photo", bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0]) }),
+    ).toMatchObject({ contentType: "image/jpeg", purpose: "avatar" });
+  });
+
   it("explains a missing provider profile instead of asking for sign-in", async () => {
     const { context: ctx } = context(
       json({ error: { code: "approved_vendor_required", message: "x" } }, 403),
@@ -381,16 +415,44 @@ describe("providerOfferTask", () => {
     });
   });
 
+  const unavailableDeployment = {
+    configured: false,
+    chainId: 8453,
+    network: "eip155:8453",
+    explorerUrl: null,
+    capabilities: { erc3009Funding: false, vapiVerify: false },
+    eip3009Domain: null,
+  };
+  const configuredDeployment = {
+    ...unavailableDeployment,
+    configured: true,
+    explorerUrl: "https://basescan.org",
+    escrowContract: ADDRESS,
+    feeRouter: ADDRESS,
+    usdc: ADDRESS,
+    maxEscrowAmountBaseUnits: "5000000000",
+    defaults: { workDurationSeconds: 172800 },
+    verifyReviewPriceBaseUnits: null,
+  };
+
+  it("refuses publishing to an unconfigured network before sending a create request", async () => {
+    const { context: ctx, requests } = context(
+      json(unavailableDeployment),
+      json({ listing: offer }),
+    );
+    await expect(
+      providerOfferTask(ctx, {
+        title: offer.title,
+        description: offer.description,
+        packages: [pack],
+      }),
+    ).rejects.toMatchObject({ code: "offer_network_unavailable" });
+    expect(requests.map((request) => request.method)).toEqual(["GET"]);
+  });
+
   it("publishes on the network vAPI reports, with the website's asset and default category", async () => {
     const { context: ctx, requests } = context(
-      json({
-        configured: false,
-        chainId: 8453,
-        network: "eip155:8453",
-        explorerUrl: null,
-        capabilities: { erc3009Funding: false, vapiVerify: false },
-        eip3009Domain: null,
-      }),
+      json(configuredDeployment),
       json({ listing: offer }),
     );
     const outcome = await providerOfferTask(ctx, {
@@ -417,12 +479,75 @@ describe("providerOfferTask", () => {
   });
 
   it("changes only the given fields of a service", async () => {
-    const { context: ctx, requests } = context(json({ listing: offer }));
+    const { context: ctx, requests } = context(json({ listing: { ...offer, asset: "ETH" } }));
     await providerOfferTask(ctx, { id: OFFER_ID, category: "software-api", paused: false });
     expect(await summary(requests[0]!)).toMatchObject({
       method: "PATCH",
       url: `${BASE}/v1/listings/${OFFER_ID}`,
       body: { category: "software_api", paused: false },
+    });
+  });
+
+  const testnet = "eip155:84532";
+  const testnetDeployment = { ...configuredDeployment, chainId: 84532, network: testnet };
+  const canonicalUsdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  const usdPackage = parseOfferPackage("starter:1:3d:One landing page with copy");
+
+  it.each([
+    ["ETH", offer.network],
+    ["another-token", offer.network],
+    [canonicalUsdc, testnet],
+    [`${offer.network}/erc20:${ADDRESS}`, testnet],
+    [ADDRESS, "eip155:1"],
+  ])("rejects USD package edits on %s on %s before PATCH", async (asset, network) => {
+    const listing = { ...offer, asset, network };
+    const { context: ctx, requests } = context(
+      json({
+        listing,
+        vendorProfile: profile("pending", { listings: [{ ...offer, id: FILE_ID }, listing] }),
+      }),
+      json({ ...testnetDeployment, listing }),
+    );
+    await expect(providerOfferTask(ctx, { id: OFFER_ID, packages: [usdPackage] })).rejects.toThrow(
+      /package prices in USD.*known USDC/iu,
+    );
+    expect(requests.map((request) => request.method)).not.toContain("PATCH");
+  });
+
+  it("refuses a package edit when the requested service is absent from the acting profile", async () => {
+    const { context: ctx, requests } = context(json({ listing: offer, vendorProfile: profile() }));
+    await expect(
+      providerOfferTask(ctx, { id: OFFER_ID, packages: [usdPackage] }),
+    ).rejects.toMatchObject({
+      code: "listing_not_found",
+    });
+    expect(requests.map((request) => request.method)).toEqual(["GET"]);
+  });
+
+  it.each([
+    ["USDC", offer.network, false],
+    [canonicalUsdc, offer.network, false],
+    [`${offer.network}/erc20:${canonicalUsdc}`, offer.network, false],
+    [ADDRESS, testnet, true],
+    [`${testnet}/erc20:${ADDRESS}`, testnet, true],
+  ])("patches USD package amounts for %s on %s", async (asset, network, needsDeployment) => {
+    const listing = { ...offer, asset, network };
+    const { context: ctx, requests } = context(
+      json({ vendorProfile: profile("pending", { listings: [listing] }) }),
+      ...(needsDeployment ? [json(testnetDeployment)] : []),
+      json({ listing }),
+    );
+    await expect(
+      providerOfferTask(ctx, { id: OFFER_ID, packages: [usdPackage] }),
+    ).resolves.toMatchObject({
+      action: "updated",
+    });
+    expect(requests.map((request) => request.method)).toEqual(
+      needsDeployment ? ["GET", "GET", "PATCH"] : ["GET", "PATCH"],
+    );
+    expect(await summary(requests.at(-1)!)).toMatchObject({
+      url: `${BASE}/v1/listings/${OFFER_ID}`,
+      body: { packages: [{ priceBaseUnits: "1000000" }] },
     });
   });
 

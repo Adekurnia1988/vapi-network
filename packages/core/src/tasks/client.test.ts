@@ -2,6 +2,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { missingTasksChain } from "./chain-port.js";
 import { createTasksClient, TasksClientError, type TasksClient } from "./client.js";
+import { TaskOperationError } from "./operation-support.js";
 import { showTask, taskStatus } from "./operations.js";
 import { freezeScopeTerms } from "./scope-terms.js";
 import { tasksResponseSchemas } from "./types.js";
@@ -923,6 +924,16 @@ describe("public task questions", () => {
       expect(request.headers.has("authorization")).toBe(false);
   });
 
+  it.each([["browser-channel"], [["browser-channel"]], [{ transport: { version: 2 } }]])(
+    "passes through opaque realtime metadata %j",
+    async (realtime) => {
+      const value = { questions: [question], realtime };
+      const recorder = recordedFetch(json(value));
+      const client = createTasksClient({ baseUrl: "https://tasks.example", fetch: recorder.fetch });
+      await expect(client.questions(ID)).resolves.toEqual(value);
+    },
+  );
+
   it("blocks private destinations on the default questions transport", async () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ questions: [] }));
     const client = createTasksClient({ baseUrl: "https://127.0.0.1" });
@@ -945,7 +956,7 @@ describe("public task questions", () => {
       fetch: recorder.fetch,
     });
     const body = "😀".repeat(500);
-    const generated = await client.ask(ID, { body });
+    const generated = await client.ask(ID, { body: ` ${body}\n` });
     expect(generated.questionId).toMatch(
       /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i,
     );
@@ -953,11 +964,11 @@ describe("public task questions", () => {
     for (let attempt = 0; attempt < 2; attempt++)
       await expect(client.ask(ID, { body, questionId })).resolves.toEqual({ question, questionId });
     const answerBody = "😀".repeat(1000);
-    await expect(client.answer(ID, "question /?", { body: answerBody })).resolves.toEqual({
+    await expect(client.answer(ID, "question /?", { body: ` ${answerBody}\n` })).resolves.toEqual({
       question,
     });
     await expect(
-      client.reply(ID, "question /?", { body: answerBody, parentId: "nested-id" }),
+      client.reply(ID, "question /?", { body: ` ${answerBody}\n`, parentId: "nested-id" }),
     ).resolves.toEqual({ reply: questionReply });
     await client.reply(ID, "question /?", { body: "😀" });
     const base = `/api/tasks/${ID}/questions`;
@@ -1007,9 +1018,9 @@ describe("public task questions", () => {
   it("rejects out-of-range code-point lengths and invalid question UUIDs before sending", async () => {
     const recorder = recordedFetch();
     const client = createTasksClient({ baseUrl: "https://tasks.example", fetch: recorder.fetch });
-    for (const body of ["😀".repeat(9), "😀".repeat(501)])
+    for (const body of [` ${"😀".repeat(9)}\n`, "😀".repeat(501)])
       await expect(client.ask(ID, { body })).rejects.toMatchObject({ code: "invalid_input" });
-    for (const body of ["", "😀".repeat(1001)]) {
+    for (const body of [" \n", "😀".repeat(1001)]) {
       await expect(client.answer(ID, OTHER_ID, { body })).rejects.toMatchObject({
         code: "invalid_input",
       });
@@ -1474,11 +1485,38 @@ describe("recorded Tasks v2 boundaries (hosted T7)", () => {
     "//another.example/",
     "/\\another.example/",
     "/\t/another.example/",
-  ])("rejects a pending action with a non-relative deep link %j", async (deepLink) => {
+    "/login",
+    `/tasks/${ID}`,
+    `/tasks/${ID}#other`,
+    "/tasks/vendors/profile#questions",
+    "/orders/../login",
+    "/orders/%2e%2e",
+    "/orders/foo%2fbar",
+  ])("rejects a pending action with an unsupported deep link %j", async (deepLink) => {
     const { v2Pending } = await import("./fixtures/tasks-v2.js");
     const recorder = recordedFetch(
       json({
         pendingActions: [{ ...v2Pending.pendingActions[0], deepLink }],
+      }),
+    );
+    const client = createTasksClient({ baseUrl: "https://tasks.example", fetch: recorder.fetch });
+    await expect(client.pending()).rejects.toMatchObject({
+      code: "invalid_response",
+      message: expect.stringContaining("deepLink"),
+    });
+  });
+  it.each([
+    ["answer", `/orders/${OTHER_ID}`],
+    ["answer", `/tasks/${OTHER_ID}#questions`],
+    ["answer", `/orders/${ID}`],
+    ["deliver", `/orders/${OTHER_ID}`],
+    ["deliver", `/tasks/${ID}#questions`],
+  ])("rejects a pending %s link to %s", async (action, deepLink) => {
+    const recorder = recordedFetch(
+      json({
+        pendingActions: [
+          { orderId: ID, title: "Audit", role: "poster", clientVerb: action, action, deepLink },
+        ],
       }),
     );
     const client = createTasksClient({ baseUrl: "https://tasks.example", fetch: recorder.fetch });
@@ -1608,6 +1646,60 @@ describe("plain show and status keep unrevealed ballots out (hosted echoes)", ()
             : { code: "network", message: expect.stringContaining("withheld") },
         );
       }
+  });
+
+  it.each([
+    [SALT.slice(2), undefined],
+    ["9".repeat(64), undefined],
+    ["Thu, 08 Oct 2026 12:01:00 GMT vote", undefined],
+    ["60", "60"],
+    ["0".repeat(64), "0"],
+    ["Thu, 08 Oct 2026 12:01:00 GMT", "Thu, 08 Oct 2026 12:01:00 GMT"],
+    ["Sunday, 06-Nov-94 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT"],
+    ["Sun Nov  6 08:49:37 1994", "Sun Nov  6 08:49:37 1994"],
+  ])(
+    "only includes a valid Retry-After in show and status errors for %j",
+    async (retryAfter, expected) => {
+      for (const read of [showTask, taskStatus]) {
+        for (const signedIn of [true, false]) {
+          const { fetch } = recordedFetch(
+            json(
+              { error: { code: "busy", message: `Pending vote ${SALT}` } },
+              {
+                status: 429,
+                headers: { "Retry-After": retryAfter },
+              },
+            ),
+          );
+          await expect(read(context(fetch), { id: ID, signedIn })).rejects.toMatchObject({
+            code: "busy",
+            message: expect.stringContaining("withheld"),
+            details: expected === undefined ? undefined : { retryAfter: expected },
+          });
+        }
+      }
+    },
+  );
+
+  it("checks Retry-After in errors already mapped by an injected read adapter", async () => {
+    const ctx = context(recordedFetch().fetch);
+    const client = {
+      ...ctx.client,
+      show: vi.fn().mockRejectedValue(
+        new TaskOperationError("busy", "Server busy", undefined, {
+          retryAfter: SALT.slice(2),
+          attempts: 2,
+        }),
+      ),
+    };
+    await expect(showTask({ ...ctx, client }, { id: ID, signedIn: true })).rejects.toMatchObject({
+      code: "busy",
+      message: "Server busy",
+      details: { attempts: 2 },
+    });
+    await expect(
+      showTask({ ...ctx, client }, { id: ID, signedIn: true }),
+    ).rejects.not.toHaveProperty("details.retryAfter");
   });
 
   it("redacts stringified and unlabelled ballot echoes but keeps tx hashes and v2State votes", async () => {

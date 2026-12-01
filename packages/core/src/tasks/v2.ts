@@ -175,18 +175,19 @@ export const taskViewFields = {
   lifecycle: taskLifecycleSchema.nullable().optional(),
   nextAction: nextActionSchema.optional(),
 };
-const pendingActionSchema = nextActionSchema.extend({
-  orderId: z.string().min(1),
-  title: z.string(),
-  role: z.enum(["poster", "worker"]),
-  clientVerb: z.string(),
-  deepLink: z
-    .string()
-    .startsWith("/")
-    .refine((link) => !link.startsWith("//") && !/[\\\t\r\n]/u.test(link), {
-      message: "Expected a same-origin relative path",
-    }),
-});
+const pendingActionSchema = nextActionSchema
+  .extend({
+    orderId: z.string().regex(/^[A-Za-z0-9_-]+$/u),
+    title: z.string(),
+    role: z.enum(["poster", "worker"]),
+    clientVerb: z.string(),
+    deepLink: z.string(),
+  })
+  .refine(
+    ({ action, orderId, deepLink }) =>
+      deepLink === (action === "answer" ? `/tasks/${orderId}#questions` : `/orders/${orderId}`),
+    { path: ["deepLink"], message: "Expected a link to this order for its pending action" },
+  );
 export const pendingActionsResponseSchema = z.looseObject({
   pendingActions: z
     .array(z.looseObject({ action: z.string() }))
