@@ -368,6 +368,20 @@ export function createTaskV2Executor(options: TasksChainOptions) {
           );
           if (gross !== BigInt(terms!.pool!.rewardPerClaimBaseUnits))
             v2GuardFailure("Hosted pool reward differs from its verified on-chain amount.");
+        } else if (action.action === "close") {
+          if (!terms?.pool) fail("Hosted pool terms are unavailable.");
+          // close() sends the pool's whole USDC balance to the poster; the acting wallet pays nothing.
+          gross = BigInt(
+            String(
+              await target.rpc.readContract({
+                address: target.pin.usdc,
+                abi: balanceAbi,
+                functionName: "balanceOf",
+                args: [target.escrow],
+              }),
+            ),
+          );
+          feeBp = 0;
         } else if (action.action === "close-rejected") {
           const milestone = target.milestones[action.i];
           if (!milestone) v2GuardFailure("The rejected milestone is unavailable.");
@@ -436,7 +450,7 @@ export function createTaskV2Executor(options: TasksChainOptions) {
         // Running payouts must use their immutable fee snapshot, never today's deployment rate.
         if (
           gross > 0n &&
-          !["fund", "cancel-offer", "expire", "approve-bond", "claim-owed"].includes(
+          !["fund", "cancel-offer", "expire", "approve-bond", "claim-owed", "close"].includes(
             action.action,
           ) &&
           !state.success
