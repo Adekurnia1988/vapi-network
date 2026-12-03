@@ -12,6 +12,14 @@ sentence under it is the summary shown on the
 
 ## Unreleased
 
+## 0.17.5 - 2026-12-03
+
+`vapi task fund` can renew an expired, unused USDC authorization without counting the replacement twice against spend caps.
+
+### Fixed
+
+- `vapi task fund` can request a new USDC authorization after vAPI or confirmed chain state proves an earlier authorization expired unused, including when a pool was already created or the signer was interrupted. The replacement counts once against spend caps.
+
 ## 0.17.4 - 2026-12-02
 
 Pools with claims work in the CLI: `vapi task claim`, `show`, `cancel … pool` and `board` read them again.
